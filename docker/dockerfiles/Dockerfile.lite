@@ -1,0 +1,70 @@
+# syntax=docker/dockerfile:1
+# Multi-arch (linux/amd64, linux/arm64) image for openGauss-Lite.
+#
+# Unlike the legacy dockerfile_lite_x86 / dockerfile_lite_arm in this folder,
+# this Dockerfile is architecture-neutral: it picks the correct prebuilt Lite
+# package and gosu binary through the automatic TARGETARCH build arg that
+# `docker buildx` injects per platform, so a single `buildx build` produces
+# both amd64 and arm64 images.
+#
+# The openGauss binaries are the OFFICIAL Lite release package that the CI
+# workflow downloads from the openGauss OBS bucket (see
+# .github/workflows/build-push-ghcr.yml). They are NOT compiled from this
+# repository's source.
+#
+# Compared with the legacy Lite Dockerfiles, two optional extras are omitted so
+# the image stays deterministic and identical across architectures:
+#   * scws.tar.gz  - Chinese full-text dictionary for chparser (not in repo)
+#   * BoostKit-SRA recall plugin - aarch64-only Kunpeng acceleration (arm Dockerfile)
+# Re-add them if you need either feature.
+
+FROM openeuler/openeuler:22.03-lts
+
+ARG TARGETARCH
+ARG OG_VERSION=5.1.0
+
+LABEL org.opencontainers.image.title="openGauss-Lite" \
+      org.opencontainers.image.description="openGauss-Lite (official release package) on openEuler 22.03 LTS" \
+      org.opencontainers.image.version="${OG_VERSION}" \
+      org.opencontainers.image.licenses="MulanPSL-2.0"
+
+ENV LANG=en_US.utf8
+ENV PGDATA=/var/lib/opengauss/data
+ENV GAUSSHOME=/usr/local/opengauss
+ENV PATH=/usr/local/opengauss/bin:${PATH}
+ENV LD_LIBRARY_PATH=/usr/local/opengauss/lib:${LD_LIBRARY_PATH}
+
+# gosu and the Lite package are placed in the build context by the CI workflow,
+# named by TARGETARCH: gosu-amd64/gosu-arm64 and lite-amd64.tar.gz/lite-arm64.tar.gz.
+COPY gosu-${TARGETARCH} /usr/local/bin/gosu
+COPY lite-${TARGETARCH}.tar.gz /tmp/lite.tar.gz
+COPY entrypoint.sh /usr/local/bin/entrypoint.sh
+
+RUN set -eux; \
+    yum install -y bzip2 curl libaio shadow tar jemalloc-devel libcgroup-devel \
+        libcurl-devel libedit-devel libxml2-devel lz4-devel numactl-devel \
+        unixODBC-devel zstd java-1.8.0-openjdk-devel openssl-devel wget unzip \
+        openblas-devel && \
+    groupadd -g 70 omm && \
+    useradd -u 70 -g omm -d /home/omm omm && \
+    mkdir -p /var/lib/opengauss /usr/local/opengauss /var/run/opengauss \
+        /docker-entrypoint-initdb.d /tmp/lite-extract && \
+    tar -xf /tmp/lite.tar.gz -C /tmp/lite-extract && \
+    tar -xf /tmp/lite-extract/openGauss-Lite-*.bin -C /usr/local/opengauss && \
+    (cp -f /tmp/lite-extract/dependency/* /usr/local/opengauss/lib/ 2>/dev/null || true) && \
+    rm -rf /tmp/lite.tar.gz /tmp/lite-extract && \
+    chown -R omm:omm /var/run/opengauss /usr/local/opengauss /var/lib/opengauss \
+        /docker-entrypoint-initdb.d && \
+    chmod 2777 /var/run/opengauss && \
+    chmod 1777 /tmp && \
+    chmod +x /usr/local/bin/gosu /usr/local/bin/entrypoint.sh && \
+    { echo 'export GAUSSHOME=/usr/local/opengauss'; \
+      echo 'export PATH=$GAUSSHOME/bin:$PATH'; \
+      echo 'export LD_LIBRARY_PATH=$GAUSSHOME/lib:$LD_LIBRARY_PATH'; \
+    } >> /home/omm/.bashrc && \
+    yum clean all && \
+    rm -rf /var/cache/yum
+
+ENTRYPOINT ["entrypoint.sh"]
+EXPOSE 5432
+CMD ["gaussdb"]

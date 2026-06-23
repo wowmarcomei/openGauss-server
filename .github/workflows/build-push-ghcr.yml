@@ -1,0 +1,202 @@
+name: Build & Push openGauss-Lite Images
+
+# Builds multi-arch (linux/amd64 + linux/arm64) container images of
+# openGauss-Lite from the OFFICIAL release package and pushes them to the
+# GitHub Container Registry (always) and Docker Hub (when configured).
+#
+# Trigger: push to mxh_dev. Pushing this workflow file itself counts, so the
+# first run fires automatically once it lands on mxh_dev.
+
+on:
+  push:
+    branches:
+      - mxh_dev
+
+# Let the newest push to a branch cancel any run already in flight for it.
+concurrency:
+  group: opengauss-lite-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # openGauss-Lite release to package. Override per-repo with the variable
+  # OG_LITE_VERSION (Settings → Secrets and variables → Actions → Variables).
+  # Only versions published on the public OBS bucket work; 5.1.0 is the newest
+  # Lite release currently reachable there (7.0.0-RC*/7.0.0/6.0.0 return 403).
+  OG_VERSION: ${{ vars.OG_LITE_VERSION || '5.1.0' }}
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Resolve image repository config
+        id: image_config
+        shell: bash
+        env:
+          GHCR_IMAGE_REPOSITORY_OVERRIDE: ${{ vars.GHCR_IMAGE_REPOSITORY }}
+          DOCKERHUB_IMAGE_REPOSITORY_OVERRIDE: ${{ vars.DOCKERHUB_IMAGE_REPOSITORY }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          REPOSITORY_LOWER=$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')
+          GHCR_IMAGE_REPOSITORY="${GHCR_IMAGE_REPOSITORY_OVERRIDE:-ghcr.io/${REPOSITORY_LOWER}}"
+          GHCR_REGISTRY="${GHCR_IMAGE_REPOSITORY%%/*}"
+
+          if [ "$GHCR_REGISTRY" = "$GHCR_IMAGE_REPOSITORY" ]; then
+            echo "GHCR_IMAGE_REPOSITORY must include a registry host, for example registry-host/owner/repo" >&2
+            exit 1
+          fi
+
+          # Default Docker Hub image to <username>/opengauss-lite.
+          DOCKERHUB_IMAGE_REPOSITORY="${DOCKERHUB_IMAGE_REPOSITORY_OVERRIDE:-${DOCKERHUB_USERNAME}/opengauss-lite}"
+
+          DOCKERHUB_ENABLED=false
+          if [ -n "${DOCKERHUB_USERNAME}" ] && [ -n "${DOCKERHUB_TOKEN}" ]; then
+            if curl -fsS "https://hub.docker.com/v2/repositories/${DOCKERHUB_IMAGE_REPOSITORY}/" >/dev/null; then
+              DOCKERHUB_ENABLED=true
+            else
+              echo "Docker Hub repository ${DOCKERHUB_IMAGE_REPOSITORY} was not found or is not accessible; Docker Hub push will be skipped."
+            fi
+          else
+            echo "Docker Hub credentials are not configured; Docker Hub push will be skipped."
+          fi
+
+          echo "ghcr_registry=${GHCR_REGISTRY}" >> "$GITHUB_OUTPUT"
+          echo "ghcr_repository=${GHCR_IMAGE_REPOSITORY}" >> "$GITHUB_OUTPUT"
+          echo "dockerhub_repository=${DOCKERHUB_IMAGE_REPOSITORY}" >> "$GITHUB_OUTPUT"
+          echo "dockerhub_enabled=${DOCKERHUB_ENABLED}" >> "$GITHUB_OUTPUT"
+          echo "GHCR repository    : ${GHCR_IMAGE_REPOSITORY}/opengauss-lite"
+          echo "Docker Hub image   : ${DOCKERHUB_IMAGE_REPOSITORY}"
+          echo "Docker Hub enabled : ${DOCKERHUB_ENABLED}"
+
+      - name: Extract metadata
+        id: meta
+        run: |
+          BRANCH_NAME=$(echo "${GITHUB_REF_NAME}" | sed 's/[^a-zA-Z0-9._-]/-/g')
+          SHORT_SHA=$(echo "${GITHUB_SHA}" | cut -c1-7)
+          BUILD_DATE=$(date -u +"%Y%m%d")
+          echo "branch=${BRANCH_NAME}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "build_date=${BUILD_DATE}" >> "$GITHUB_OUTPUT"
+          echo "Branch: ${BRANCH_NAME}, SHA: ${SHORT_SHA}, Date: ${BUILD_DATE}"
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ steps.image_config.outputs.ghcr_registry }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Login to Docker Hub
+        if: steps.image_config.outputs.dockerhub_enabled == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # ======================== Prepare build context ========================
+
+      - name: Prepare build context
+        env:
+          OG_VERSION: ${{ env.OG_VERSION }}
+        run: |
+          set -euo pipefail
+          CTX="docker/dockerfiles/_ci_lite_ctx"
+          mkdir -p "$CTX"
+
+          # gosu binaries + entrypoint are shipped in the repo (version-agnostic).
+          SRC_DIR="docker/dockerfiles/7.0.0-RC2"
+          test -f "${SRC_DIR}/gosu-amd64"   || { echo "missing ${SRC_DIR}/gosu-amd64";   exit 1; }
+          test -f "${SRC_DIR}/gosu-arm64"   || { echo "missing ${SRC_DIR}/gosu-arm64";   exit 1; }
+          test -f "${SRC_DIR}/entrypoint.sh" || { echo "missing ${SRC_DIR}/entrypoint.sh"; exit 1; }
+          cp "${SRC_DIR}/gosu-amd64"    "$CTX/gosu-amd64"
+          cp "${SRC_DIR}/gosu-arm64"    "$CTX/gosu-arm64"
+          cp "${SRC_DIR}/entrypoint.sh" "$CTX/entrypoint.sh"
+          cp docker/dockerfiles/Dockerfile.lite "$CTX/Dockerfile"
+
+          # Official Lite packages from the openGauss OBS bucket, renamed to the
+          # TARGETARCH-based names the Dockerfile expects.
+          X86_URL="https://opengauss.obs.cn-south-1.myhuaweicloud.com/${OG_VERSION}/x86_openEuler_2203/openGauss-Lite-${OG_VERSION}-openEuler-x86_64.tar.gz"
+          ARM_URL="https://opengauss.obs.cn-south-1.myhuaweicloud.com/${OG_VERSION}/arm_2203/openGauss-Lite-${OG_VERSION}-openEuler-aarch64.tar.gz"
+          echo "Fetching ${X86_URL}"
+          curl -fSL --retry 3 -o "$CTX/lite-amd64.tar.gz" "$X86_URL"
+          echo "Fetching ${ARM_URL}"
+          curl -fSL --retry 3 -o "$CTX/lite-arm64.tar.gz" "$ARM_URL"
+
+          ls -lh "$CTX"
+
+      # ======================== Build & push to GHCR ========================
+
+      - name: Build and push openGauss-Lite to GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: docker/dockerfiles/_ci_lite_ctx
+          file: docker/dockerfiles/_ci_lite_ctx/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            OG_VERSION=${{ env.OG_VERSION }}
+          tags: |
+            ${{ steps.image_config.outputs.ghcr_repository }}/opengauss-lite:latest
+            ${{ steps.image_config.outputs.ghcr_repository }}/opengauss-lite:${{ steps.meta.outputs.branch }}
+            ${{ steps.image_config.outputs.ghcr_repository }}/opengauss-lite:${{ env.OG_VERSION }}
+            ${{ steps.image_config.outputs.ghcr_repository }}/opengauss-lite:${{ steps.meta.outputs.branch }}-${{ steps.meta.outputs.build_date }}-${{ steps.meta.outputs.short_sha }}
+          cache-from: type=gha,scope=opengauss-lite
+          cache-to: type=gha,scope=opengauss-lite,mode=max
+
+      # ======================== Push to Docker Hub ========================
+
+      - name: Tag and push openGauss-Lite to Docker Hub
+        if: steps.image_config.outputs.dockerhub_enabled == 'true'
+        run: |
+          set -euo pipefail
+          DH="${{ steps.image_config.outputs.dockerhub_repository }}"
+          SRC="${{ steps.image_config.outputs.ghcr_repository }}/opengauss-lite:${{ steps.meta.outputs.branch }}"
+          docker buildx imagetools create \
+            -t "${DH}:latest" \
+            -t "${DH}:${{ steps.meta.outputs.branch }}" \
+            -t "${DH}:${{ env.OG_VERSION }}" \
+            -t "${DH}:${{ steps.meta.outputs.branch }}-${{ steps.meta.outputs.build_date }}-${{ steps.meta.outputs.short_sha }}" \
+            "${SRC}"
+
+      - name: Print image summary
+        env:
+          DOCKERHUB_ENABLED: ${{ steps.image_config.outputs.dockerhub_enabled }}
+        run: |
+          GHCR="${{ steps.image_config.outputs.ghcr_repository }}/opengauss-lite"
+          DH="${{ steps.image_config.outputs.dockerhub_repository }}"
+          echo "============================================"
+          echo " openGauss-Lite image publish summary"
+          echo "============================================"
+          echo "  openGauss version : ${{ env.OG_VERSION }}"
+          echo "  platforms         : linux/amd64, linux/arm64"
+          echo ""
+          echo "  === GHCR ==="
+          echo "  ${GHCR}:latest"
+          echo "  ${GHCR}:${{ steps.meta.outputs.branch }}"
+          echo "  ${GHCR}:${{ env.OG_VERSION }}"
+          echo "  ${GHCR}:${{ steps.meta.outputs.branch }}-${{ steps.meta.outputs.build_date }}-${{ steps.meta.outputs.short_sha }}"
+          echo ""
+          echo "  === Docker Hub ==="
+          if [ "${DOCKERHUB_ENABLED}" = "true" ]; then
+            echo "  ${DH}:latest"
+            echo "  ${DH}:${{ steps.meta.outputs.branch }}"
+            echo "  ${DH}:${{ env.OG_VERSION }}"
+          else
+            echo "  skipped: repository missing/inaccessible or Docker Hub credentials not configured"
+          fi
+          echo "============================================"
